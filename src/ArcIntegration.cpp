@@ -149,16 +149,16 @@ void OnArcCombat(void* data, const char* sourceArea) {
     // TOME DETECTION (skillid 1080)
     // ============================================================
 
-    if (srcSelf &&
-        sc == 0 &&
-        act == 1 /*START*/ &&
-        sid == kTomeSkillId)
-    {
-        if (nowMs - gLastTomeSentMs > 1500) {
-            SendPlayerUpdate(PlayerEventType::TOME_USED, kTomeSkillId, "Tome");
-            gLastTomeSentMs = nowMs;
-        }
-    }
+    //if (srcSelf &&
+    //    sc == 0 &&
+    //    act == 1 /*START*/ &&
+    //    sid == kTomeSkillId)
+    //{
+    //    if (nowMs - gLastTomeSentMs > 1500) {
+    //        SendPlayerUpdate(PlayerEventType::TOME_USED, kTomeSkillId, "Tome");
+    //        gLastTomeSentMs = nowMs;
+    //    }
+    //}
 
     // === Rilevazione Skill 6 (cura attiva) ===
     if (e->src && e->src->self == 1) {

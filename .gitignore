@@ -259,3 +259,8 @@ paket-files/
 # Python Tools for Visual Studio (PTVS)
 __pycache__/
 *.pyc
+# Linux/mingw cross-compile build artifacts (not part of the MSVC build)
+*.o
+*.dll
+src/Logger.h
+src/Mumble

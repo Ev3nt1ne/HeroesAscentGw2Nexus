@@ -41,8 +41,68 @@ static std::string WideToUtf8(const wchar_t* ws) {
     return out;
 }
 
-static void HttpPostJSON(const wchar_t* host,
-    const wchar_t* path,
+// --- Server endpoint configuration ----------------------------------------
+// Default is PRODUCTION: HTTPS to heroesascent.org on 443. A local dev machine
+// can override this by dropping a server.json next to the addon, e.g.:
+//     { "host": "localhost", "port": 8000, "secure": false }
+// The file is gitignored and absent from release builds, so a shipped addon
+// always defaults to production HTTPS. Guardrail for hard-constraint #6 (all
+// addon<->server traffic over HTTPS): "secure": false is only honored when the
+// host is localhost — any non-local host is forced back to HTTPS:443.
+struct ServerEndpoint {
+    std::wstring host = L"heroesascent.org";
+    INTERNET_PORT port = INTERNET_DEFAULT_HTTPS_PORT;
+    bool          secure = true;
+};
+static ServerEndpoint gEndpoint; // set once in InitNetwork, read-only after
+
+static bool IsLocalHost(const std::wstring& h) {
+    return h == L"localhost" || h == L"127.0.0.1" || h == L"::1";
+}
+
+static void LoadServerConfig() {
+    std::string path = GetAddonBasePath() + "\\server.json";
+    std::ifstream in(path);
+    if (!in.is_open()) return; // no override -> production defaults
+
+    try {
+        json j;
+        in >> j;
+
+        if (j.contains("host")) {
+            std::string h = j["host"].get<std::string>();
+            gEndpoint.host.assign(h.begin(), h.end()); // hostnames are ASCII
+        }
+        bool secure = j.value("secure", true);
+        int  port = j.value("port", secure ? 443 : 80);
+
+        // Never allow plaintext to a non-local host.
+        if (!secure && !IsLocalHost(gEndpoint.host)) {
+            secure = true;
+            port = 443;
+            if (APIDefs)
+                APIDefs->Log(ELogLevel_WARNING, "Network",
+                    "server.json requested http for a non-local host; forcing https:443.");
+        }
+
+        gEndpoint.secure = secure;
+        gEndpoint.port = (INTERNET_PORT)port;
+
+        if (APIDefs)
+            APIDefs->Log(ELogLevel_INFO, "Network",
+                ("Server endpoint override: " + WideToUtf8(gEndpoint.host.c_str())
+                    + ":" + std::to_string(gEndpoint.port)
+                    + (gEndpoint.secure ? " (https)" : " (http)")).c_str());
+    }
+    catch (const std::exception& e) {
+        gEndpoint = ServerEndpoint{}; // reset to safe production defaults
+        if (APIDefs)
+            APIDefs->Log(ELogLevel_WARNING, "Network",
+                (std::string("Failed to parse server.json, using production defaults: ") + e.what()).c_str());
+    }
+}
+
+static void HttpPostJSON(const wchar_t* path,
     const std::string& body,
     std::string& outResp,
     DWORD timeoutMs = 0) // opzionale (0 = usa default di sistema)
@@ -54,13 +114,13 @@ static void HttpPostJSON(const wchar_t* host,
         0);
     if (!s) return;
 
-    HINTERNET c = WinHttpConnect(s, host, INTERNET_DEFAULT_HTTPS_PORT, 0);
+    HINTERNET c = WinHttpConnect(s, gEndpoint.host.c_str(), gEndpoint.port, 0);
     if (!c) { WinHttpCloseHandle(s); return; }
 
     HINTERNET r = WinHttpOpenRequest(c, L"POST", path, NULL,
         WINHTTP_NO_REFERER,
         WINHTTP_DEFAULT_ACCEPT_TYPES,
-        WINHTTP_FLAG_SECURE);
+        gEndpoint.secure ? WINHTTP_FLAG_SECURE : 0);
     if (!r) { WinHttpCloseHandle(c); WinHttpCloseHandle(s); return; }
 
     // Se specificato, imposta timeout personalizzato
@@ -108,7 +168,7 @@ static void HttpPostJSON(const wchar_t* host,
 
 void SendJsonToServer(const wchar_t* path, const std::string& body, std::string& outResp) {
     outResp.clear();
-    HttpPostJSON(L"heroesascent.org", path, body, outResp);
+    HttpPostJSON(path, body, outResp);
 
     {   
         std::scoped_lock lk(gStateMx);
@@ -201,7 +261,7 @@ void CheckAccountToken() {
 
 
     std::string resp;
-    HttpPostJSON(L"heroesascent.org", L"/api/account/check", payload.str(), resp);
+    HttpPostJSON(L"/api/account/check", payload.str(), resp);
 
     if (APIDefs)
         APIDefs->Log(ELogLevel_INFO, "Network", ("Token check response: " + resp).c_str());
@@ -261,7 +321,7 @@ void SendRegistration() {
     p << "}";
 
     std::string resp;
-    HttpPostJSON(L"heroesascent.org", L"/api/account/register", p.str(), resp, 70000);
+    HttpPostJSON(L"/api/account/register", p.str(), resp, 70000);
 
     if (APIDefs)
         APIDefs->Log(ELogLevel_INFO, "Network", ("Registration raw response: " + resp).c_str());
@@ -444,7 +504,7 @@ void SendPlayerUpdate(
 
     // === Invio ===
     std::string resp;
-    HttpPostJSON(L"heroesascent.org", L"/api/character/update", payload.dump(), resp);
+    HttpPostJSON(L"/api/character/update", payload.dump(), resp);
 
     // === Risposta ===
     { 
@@ -558,7 +618,7 @@ void CheckServerStatus() {
         return;
     }
 
-    HINTERNET hConnect = WinHttpConnect(hSession, L"heroesascent.org", INTERNET_DEFAULT_HTTPS_PORT, 0);
+    HINTERNET hConnect = WinHttpConnect(hSession, gEndpoint.host.c_str(), gEndpoint.port, 0);
     if (!hConnect) {
         if (APIDefs) APIDefs->Log(ELogLevel_WARNING, "Network", "WinHttpConnect failed");
         WinHttpCloseHandle(hSession);
@@ -571,7 +631,8 @@ void CheckServerStatus() {
     }
 
     HINTERNET hRequest = WinHttpOpenRequest(hConnect, L"GET", L"/api/status", NULL,
-        WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+        WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
+        gEndpoint.secure ? WINHTTP_FLAG_SECURE : 0);
     if (!hRequest) {
         if (APIDefs) APIDefs->Log(ELogLevel_WARNING, "Network", "WinHttpOpenRequest failed");
         WinHttpCloseHandle(hConnect); WinHttpCloseHandle(hSession);
@@ -627,6 +688,7 @@ void CheckServerStatus() {
 
 void InitNetwork(AddonAPI* api) {
     (void)api;
+    LoadServerConfig(); // production defaults unless a local server.json overrides
     std::scoped_lock lk(gStateMx);
     ServerStatus = "Checking…";
 }

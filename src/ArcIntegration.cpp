@@ -11,6 +11,18 @@
 
 extern AddonAPI* APIDefs;
 
+// Valori di cbtstatechange di ArcDPS che ci interessano.
+// Fonte: deltaconnected.com/arcdps/evtc/README.txt (verificato 2026-07-14).
+// ArcDPS MODERNO consegna l'applicazione/rimozione dei buff come STATECHANGE
+// (non più come "buff==1 && is_statechange==0", firma ormai obsoleta che non
+// scattava più — vedi docs/buff-probe-findings.md). Ri-verificare a ogni
+// aggiornamento di ArcDPS: Delta aggiunge i nuovi statechange IN CODA, quindi
+// questi valori sono stabili ma non garantiti.
+static constexpr uint8_t CBTS_BUFFINITIAL       = 18; // buff già attivo all'inizio del tracking (login/cambio mappa)
+static constexpr uint8_t CBTS_BUFFAPPLY         = 69; // buff applicato
+static constexpr uint8_t CBTS_BUFFREMOVE_SINGLE = 71; // rimosso uno stack
+static constexpr uint8_t CBTS_BUFFREMOVE_ALL    = 72; // rimossi tutti gli stack
+
 void RawDump(void* data, const char* area)
 {
     if (!data) return;
@@ -255,26 +267,60 @@ void OnArcCombat(void* data, const char* sourceArea) {
     }
 
 
-    // === Rilevazione BUFF applicati al giocatore ===
-    bool isBuffApply =
-        (e->ev->buff == 1 && e->ev->is_statechange == 0) ||
-        (e->ev->is_statechange == 41);
+    // === Rilevazione BUFF vietati applicati al GIOCATORE ===
+    // Cogliamo sia il buff appena applicato (CBTS_BUFFAPPLY) sia uno GIÀ ATTIVO
+    // al login/cambio mappa (CBTS_BUFFINITIAL) — così un boost di gilda o un cibo
+    // acceso PRIMA di avviare non sfugge. Richiediamo dst->self: conta solo il
+    // buff SUL giocatore (in un tentativo reale è comunque in solo, ma questo
+    // evita falsi positivi dai buff altrui durante i test in squad).
+    // NB: non filtriamo su e->ev->buff — negli eventi CBTS_BUFFINITIAL quel campo
+    // NON vale 1 (osservato = 18); lo statechange stesso identifica l'evento buff.
+    const bool isSelfBuffEvent =
+        (sc == CBTS_BUFFAPPLY || sc == CBTS_BUFFINITIAL) &&
+        e->dst && e->dst->self == 1;
 
-    if (isBuffApply && e->ev->is_activation == 0)
+    if (isSelfBuffEvent)
     {
         const char* buffName = e->skillname ? e->skillname : "";
         uint32_t buffId = e->ev->skillid;
 
-        // Filtra Nourishment / Enhancement per SELF
-        if ((strcmp(buffName, "Nourishment") == 0 ||
-            strcmp(buffName, "Enhancement") == 0) &&
-            e->dst && e->dst->self == 1)
+        // Buff vietati per ID (stabile, indipendente dalla lingua del client).
+        // Il server traduce ID/nome nel codice di violazione corretto
+        // (BUFF_FORBIDDEN_*): qui SOLO rilevare e inoltrare, mai giudicare.
+        //
+        // AFFIDABILITÀ (verificato in-game 2026-07-14 → docs/buff-probe-findings.md):
+        //  - Cibo/Enhancement: AFFIDABILE — ArcDPS emette apply e replay BUFFINITIAL.
+        //  - Boost di gilda + Reinforced Armor: BEST-EFFORT. ArcDPS NON emette in modo
+        //    affidabile l'apply di questi buff (un boost già attivo o cambiato spesso
+        //    non genera alcun evento catturabile; Reinforced Armor mai osservato). Quando
+        //    scatta è corretto (nessun falso positivo), ma NON è una copertura completa:
+        //    l'enforcement primario del vantaggio di gilda resta lato server (controllo
+        //    rappresentazione, ban gilda-hall) + review livestream. Vedi docs/TODO.md.
+        static const std::unordered_set<uint32_t> ForbiddenBuffIDs = {
+            9994,   // Nourishment (categoria cibo)    — regola 9 (affidabile)
+            9958,   // Enhancement (categoria utility) — regola 9 (affidabile)
+            9283,   // Reinforced Armor  — regola 8 (best-effort: ID mai osservato live, da confermare)
+            // --- Boost di gilda (regola 7) ---
+            33106,  // Guild Experience Boost
+            32103,  // Guild Karma Boost
+            32665,  // Guild WvW Experience Bonus
+            33362,  // Guild PvP Reward Track Boost
+            33772,  // Guild Map Bonus Boost
+            33833,  // Guild Item Research
+            33969,  // Guild Crafting Boost
+            33984,  // Guild Gathering Boost
+            35126,  // Guild WvW Reward Track Boost
+        };
+
+        // Fallback per NOME sulle categorie generiche cibo/utility: cibi diversi
+        // possono applicare un ID specifico diverso da 9994/9958 pur mantenendo il
+        // nome di categoria "Nourishment"/"Enhancement" (che il server riconosce).
+        const bool byName = (strcmp(buffName, "Nourishment") == 0 ||
+                             strcmp(buffName, "Enhancement") == 0);
+
+        if (ForbiddenBuffIDs.count(buffId) || byName)
         {
             OnBuffApplied(buffId, buffName);
-        }
-        else if (buffId == 9283)  // Reinforced Armor → NON serve dst->self
-        {
-            OnBuffApplied(9283, "Reinforced Armor");
         }
     }
 
